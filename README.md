@@ -39,7 +39,14 @@ Quanto mais longe (menor a pessoa na tela), menor o dano, exceto no sniper.
 
 ## Publicar
 É um site estático: basta hospedar a pasta em qualquer lugar com HTTPS (GitHub Pages, Netlify, Cloudflare Pages).
-A conexão entre os jogadores usa o servidor público gratuito do PeerJS. Para testar com um servidor próprio, abra com `?peerhost=SEU_HOST&peerport=9000`.
+A conexão entre os jogadores usa dois caminhos ao mesmo tempo:
+
+1. **Direto** (WebRTC, pelo servidor público gratuito do PeerJS). É o mais rápido, mas muitas redes 4G bloqueiam.
+2. **Pelo servidor**: as mensagens passam por servidores MQTT públicos (EMQX, HiveMQ e Mosquitto) via WebSocket. Funciona em qualquer rede.
+
+Cada mensagem vai por todos os caminhos abertos, e quem recebe ignora as repetidas. O estado da rede aparece no menu ⚙ durante o jogo.
+
+Para testar com servidores próprios: `?peerhost=SEU_HOST&peerport=9000` (PeerJS) e `?mqtt=wss://host1/mqtt,wss://host2/mqtt` (MQTT).
 
 Na primeira vez o jogo baixa uns 22 MB (a maior parte é a IA). Depois fica no cache do navegador.
 

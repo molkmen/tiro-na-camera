@@ -66,6 +66,7 @@
   .topright{position:absolute;right:max(10px,env(safe-area-inset-right));top:calc(max(10px,env(safe-area-inset-top)) + 54px);display:flex;flex-direction:column;gap:8px;align-items:flex-end;z-index:2}
   #opts{display:flex;flex-direction:column;gap:6px;background:rgba(10,12,15,.9);border:1px solid var(--line);border-radius:12px;padding:8px}
   #opts.hidden{display:none}
+  .netinfo{font-size:11px;opacity:.7;text-align:center;padding:2px 4px}
   .iconbtn{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;font-weight:700}
   #toast{position:absolute;left:50%;top:22%;transform:translateX(-50%);font-size:clamp(20px,5vw,34px);font-weight:900;text-align:center;text-shadow:0 2px 10px #000;pointer-events:none;white-space:pre-line;transition:opacity .3s}
   #hurt{position:absolute;inset:0;pointer-events:none;opacity:0;background:radial-gradient(ellipse at center,transparent 35%,rgba(255,0,0,.75) 100%);transition:opacity .35s}
@@ -107,7 +108,7 @@
     <div class="status">Passe este código para o seu amigo:</div>
     <div class="bigcode" id="roomCode">----</div>
     <button class="btn" id="bShare">Compartilhar link</button>
-    <div class="status" id="lobbyStatus">Esperando o oponente entrar…</div>
+    <div class="status" id="lobbyStatus" style="white-space:pre-line">Esperando o oponente entrar…</div>
     <button class="btn ghost" id="bCancel">Cancelar</button>
   </div>
 </section>
@@ -143,6 +144,7 @@
       <button class="iconbtn" id="bQuality">Gráficos: alto</button>
       <button class="iconbtn" id="bSound">Som: sim</button>
       <button class="iconbtn" id="bSkel">Esqueleto: não</button>
+      <div id="netInfo" class="netinfo"></div>
       <button class="iconbtn" id="bExit">Sair</button>
     </div>
   </div>
@@ -275,53 +277,213 @@ const SFX = {
 };
 
 /* =====================================================================
-   REDE (PeerJS / WebRTC)
+   REDE: dois caminhos ao mesmo tempo
+   1) Direto entre os celulares (WebRTC / PeerJS): rápido, mas muitas redes 4G bloqueiam.
+   2) Retransmissão por servidores MQTT públicos (WebSocket): funciona em qualquer rede.
+   Cada mensagem vai por todos os caminhos abertos e quem recebe descarta as repetidas.
    ===================================================================== */
 const PREFIX = "tirocamera-v1-";
 const _q = new URLSearchParams(location.search);
 const PEER_OPTS = _q.get("peerhost") ? {host:_q.get("peerhost"), port:+(_q.get("peerport") || 9000), path:"/", secure:location.protocol === "https:", debug:0} : {debug:0};
-let peer = null, conn = null;
+const BROKERS = _q.has("mqtt") ? _q.get("mqtt").split(",").filter(Boolean)
+  : ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+const NET = { code:null, me:Math.random().toString(36).slice(2, 10), op:null, seq:0, seen:new Map(),
+  lastHeard:0, connected:false, lost:false, peer:null, dc:null, relays:[], timers:[], t0:0, tries:0 };
 function genCode(){ const a = "ABCDEFGHJKLMNPQRSTUVWXYZ"; return Array.from({length:4}, () => a[Math.floor(Math.random()*a.length)]).join(""); }
+
+/* Cliente MQTT 3.1.1 mínimo (só QoS 0) sobre WebSocket */
+function mqttRelay(url, topic, onMsg, onState){
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let ws = null, buf = new Uint8Array(0), ready = false, closed = false, ping = 0, retry = 1000, timer = 0;
+  const str = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+  const pkt = (h, body) => { const len = []; let n = body.length;
+    do { let d = n % 128; n = Math.floor(n / 128); if (n) d |= 128; len.push(d); } while (n);
+    const out = new Uint8Array(1 + len.length + body.length); out[0] = h; out.set(len, 1); out.set(body, 1 + len.length); return out; };
+  function down(){ if (ready){ ready = false; onState(); } clearInterval(ping); }
+  function connect(){
+    if (closed || (ws && ws.readyState < 2)) return;
+    clearTimeout(timer); buf = new Uint8Array(0);
+    let s; try { s = ws = new WebSocket(url, "mqtt"); } catch { return later(); }
+    s.binaryType = "arraybuffer";
+    s.onopen = () => s.send(pkt(0x10, [...str("MQTT"), 4, 2, 0, 30, ...str("tc_" + NET.me + "_" + Math.random().toString(36).slice(2, 6))]));
+    s.onmessage = e => { if (s === ws) feed(new Uint8Array(e.data)); };
+    s.onclose = () => { if (s !== ws) return; ws = null; down(); later(); };
+    s.onerror = () => { try { s.close(); } catch {} };
+  }
+  function later(){ if (closed) return; clearTimeout(timer); timer = setTimeout(connect, retry); retry = Math.min(retry * 2, 4000); }
+  function feed(chunk){
+    const b = new Uint8Array(buf.length + chunk.length); b.set(buf); b.set(chunk, buf.length); buf = b;
+    for (;;){
+      if (buf.length < 2) return;
+      let len = 0, mul = 1, i = 1, d;
+      do { if (i >= buf.length) return; d = buf[i++]; len += (d & 127) * mul; mul *= 128; } while (d & 128);
+      if (buf.length < i + len) return;
+      const h = buf[0], body = buf.subarray(i, i + len); buf = buf.slice(i + len);
+      handle(h, body);
+    }
+  }
+  function handle(h, body){
+    const type = h >> 4;
+    if (type === 2){ // CONNACK
+      if (body[1] !== 0) { try { ws.close(); } catch {} return; }
+      ws.send(pkt(0x82, [0, 1, ...str(topic), 0]));
+    } else if (type === 9){ // SUBACK
+      ready = true; retry = 1000; onState();
+      clearInterval(ping); ping = setInterval(() => { try { ws && ws.send(new Uint8Array([0xC0, 0])); } catch {} }, 20000);
+    } else if (type === 3){ // PUBLISH
+      const tl = (body[0] << 8) | body[1]; let p = 2 + tl; if ((h >> 1) & 3) p += 2;
+      try { onMsg(JSON.parse(dec.decode(body.subarray(p)))); } catch {}
+    }
+  }
+  connect();
+  return {
+    url, get ready(){ return ready; },
+    publish(obj){ if (ready && ws) try { ws.send(pkt(0x30, [...str(topic), ...enc.encode(JSON.stringify(obj))])); } catch {} },
+    kick(){ if (!ready && !closed){ retry = 1000; connect(); } },
+    close(){ closed = true; clearTimeout(timer); down(); try { ws && ws.close(); } catch {} },
+  };
+}
+
+function netStatus(){
+  const r = NET.relays.filter(x => x.ready).length, direct = !!(NET.dc && NET.dc.open);
+  const txt = `Rede: ${direct ? "direta ✓" : "direta ✗"} · servidores ${r}/${NET.relays.length}`;
+  const el = $("netInfo"); if (el) el.textContent = txt;
+  return {r, direct, peerOpen: !!(NET.peer && NET.peer.open)};
+}
+function netOnline(){ const s = netStatus(); return s.r > 0 || s.peerOpen; }
+
+function netReset(){
+  NET.timers.forEach(clearInterval); NET.timers = [];
+  NET.relays.forEach(r => r.close()); NET.relays = [];
+  try { NET.peer && NET.peer.destroy(); } catch {}
+  NET.peer = null; NET.dc = null; NET.op = null; NET.connected = false; NET.lost = false; NET.tries = 0;
+}
+function netStart(code){
+  netReset();
+  NET.code = code; NET.t0 = performance.now();
+  const topic = "tirocamera/v1/" + code;
+  NET.relays = BROKERS.map(u => mqttRelay(u, topic, env => netRecv(env), netStatus));
+  // mantém a ligação viva e percebe quando o oponente some
+  NET.timers.push(setInterval(() => {
+    if (!NET.connected) return;
+    netSend({t:"ping"}, NET.op);
+    const silent = performance.now() - NET.lastHeard;
+    if (silent > 10000 && !NET.lost){ NET.lost = true; toast("Sem sinal do oponente. Tentando reconectar…", 4000); log("Conexão com o oponente caiu"); }
+  }, 2000));
+}
+function netSend(m, to){
+  const env = {f:NET.me, s:++NET.seq, m}; if (to) env.to = to;
+  if (NET.dc && NET.dc.open) try { NET.dc.send(env); } catch {}
+  for (const r of NET.relays) r.publish(env);
+}
+function send(m){ if (NET.connected) netSend(m, NET.op); }
+function heard(){
+  NET.lastHeard = performance.now();
+  if (NET.lost){ NET.lost = false; toast("Oponente reconectado", 2000); log("Conexão restabelecida"); }
+}
+function netRecv(env){
+  if (!env || typeof env !== "object" || !env.m || env.f === NET.me) return;
+  if (env.to && env.to !== NET.me) return;
+  const k = env.f + ":" + env.s;
+  if (NET.seen.has(k)) return;
+  NET.seen.set(k, 1); if (NET.seen.size > 600) NET.seen.delete(NET.seen.keys().next().value);
+  const m = env.m;
+
+  if (S.mode === "host"){
+    if (m.t === "join"){
+      if (NET.op && NET.op !== env.f && performance.now() - NET.lastHeard < 8000){ netSend({t:"full"}, env.f); return; }
+      const first = !NET.connected || NET.op !== env.f;
+      NET.op = env.f; NET.connected = true; heard();
+      netSend({t:"hello", name:S.name, weapon:S.weaponKey}, env.f);
+      if (first){
+        S.opName = (m.name || "Oponente").slice(0, 14); renderHud(); log(`${S.opName} entrou na partida`);
+        if ($("game").classList.contains("hidden")) startGame();
+      }
+      return;
+    }
+    if (env.f !== NET.op) return;
+  } else if (S.mode === "guest"){
+    if (m.t === "full" && !NET.connected){ $("menuStatus").textContent = "Essa sala já tem dois jogadores."; netReset(); return; }
+    if (m.t === "hello"){
+      if (NET.connected && env.f === NET.op){ heard(); return; }
+      if (NET.connected) return;
+      NET.op = env.f; NET.connected = true; heard();
+      $("menuStatus").textContent = "";
+      onData(m);
+      return;
+    }
+    if (env.f !== NET.op) return;
+  } else return;
+
+  heard();
+  if (m.t !== "ping") onData(m);
+}
+
+function attachDc(c){
+  c.on("open", () => { if (!(NET.dc && NET.dc.open)) NET.dc = c; netStatus(); });
+  c.on("data", d => netRecv(d));
+  c.on("close", () => { if (NET.dc === c) NET.dc = null; netStatus(); });
+  c.on("error", () => {});
+}
+function peerCommon(p){
+  p.on("disconnected", () => { netStatus(); setTimeout(() => { if (p === NET.peer && p.disconnected && !p.destroyed) try { p.reconnect(); } catch {} }, 1500); });
+  p.on("open", netStatus);
+}
 
 function hostRoom(){
   const code = genCode();
   $("roomCode").textContent = code;
-  show("lobby"); $("lobbyStatus").textContent = "Conectando ao servidor…";
-  peer = new Peer(PREFIX + code, PEER_OPTS);
-  peer.on("open", () => $("lobbyStatus").textContent = "Esperando o oponente entrar…");
-  peer.on("connection", c => {
-    if (conn && conn.open) { c.on("open", () => { c.send({t:"full"}); setTimeout(() => c.close(), 300); }); return; }
-    setupConn(c);
-  });
-  peer.on("error", e => {
-    if (e.type === "unavailable-id") { peer.destroy(); hostRoom(); return; }
-    $("lobbyStatus").textContent = "Erro de conexão: " + e.type;
-  });
+  show("lobby"); $("lobbyStatus").textContent = "Conectando…";
+  netStart(code);
+  let p;
+  try { p = NET.peer = new Peer(PREFIX + code, PEER_OPTS); } catch { p = null; }
+  if (p){
+    peerCommon(p);
+    p.on("connection", c => {
+      if (NET.dc && NET.dc.open && c.peer !== NET.dc.peer){ c.on("open", () => setTimeout(() => c.close(), 300)); return; }
+      attachDc(c);
+    });
+    p.on("error", e => {
+      // código já usado por outra sala no servidor direto: gera outro, se ninguém entrou ainda
+      if (e.type === "unavailable-id" && !NET.connected && performance.now() - NET.t0 < 6000){ hostRoom(); return; }
+    });
+  }
+  NET.timers.push(setInterval(() => {
+    if (NET.connected) return;
+    const el = $("lobbyStatus");
+    if (netOnline()) el.textContent = "Sala pronta! Esperando o oponente entrar…\nDeixe o jogo aberto nesta tela.";
+    else if (performance.now() - NET.t0 > 8000) el.textContent = "Não consegui falar com os servidores. Confira a internet do celular.";
+  }, 500));
 }
 function joinRoom(code){
   code = code.toUpperCase().trim();
   if (code.length !== 4) { $("menuStatus").textContent = "O código tem 4 letras."; return; }
   $("menuStatus").textContent = "Conectando…";
-  peer = new Peer(PEER_OPTS);
-  peer.on("open", () => setupConn(peer.connect(PREFIX + code, {reliable:true})));
-  peer.on("error", e => {
-    $("menuStatus").textContent = e.type === "peer-unavailable" ? "Sala não encontrada. Confira o código." : "Erro de conexão: " + e.type;
-  });
+  netStart(code);
+  let p;
+  try { p = NET.peer = new Peer(PEER_OPTS); } catch { p = null; }
+  const tryDirect = () => { if (p && p.open && !(NET.dc && NET.dc.open) && NET.tries < 8){ NET.tries++; try { attachDc(p.connect(PREFIX + code, {reliable:true})); } catch {} } };
+  if (p){ peerCommon(p); p.on("open", tryDirect); p.on("error", () => {}); }
+  let n = 0;
+  NET.timers.push(setInterval(() => {
+    if (NET.connected){ if (!(NET.dc && NET.dc.open) && n++ % 8 === 0) tryDirect(); return; }
+    netSend({t:"join", name:S.name, weapon:S.weaponKey});
+    if (n++ % 6 === 5) tryDirect();
+    const t = performance.now() - NET.t0, el = $("menuStatus");
+    if (!netOnline() && t > 8000) el.textContent = "Não consegui falar com os servidores. Confira a internet do celular.";
+    else if (t > 9000) el.textContent = `Procurando a sala ${code}… Confira o código e peça para o amigo deixar o jogo aberto na tela da sala.`;
+    else el.textContent = "Conectando à sala " + code + "…";
+  }, 1000));
 }
-function setupConn(c){
-  conn = c;
-  c.on("open", () => {
-    send({t:"hello", name:S.name, weapon:S.weaponKey});
-    if (S.mode === "host") startGame();
-  });
-  c.on("data", onData);
-  c.on("close", () => { if (S.mode !== "train") { toast("Oponente desconectou", 4000); S.opName = "Desconectado"; renderHud(); } });
-}
-function send(m){ if (conn && conn.open) conn.send(m); }
+// ao voltar para o jogo (ex.: depois de mandar o código no WhatsApp) reconecta na hora
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  NET.relays.forEach(r => r.kick());
+  const p = NET.peer; if (p && p.disconnected && !p.destroyed) try { p.reconnect(); } catch {}
+});
 
 function onData(m){
   switch (m.t){
-    case "full": $("menuStatus").textContent = "Essa sala já tem dois jogadores."; break;
     case "hello":
       S.opName = (m.name || "Oponente").slice(0, 14);
       if (S.mode === "guest" && $("game").classList.contains("hidden")) startGame();
@@ -1147,7 +1309,7 @@ const getName = () => { const n = $("name").value.trim().slice(0, 14) || "Jogado
 $("bCreate").onclick = () => { audio(); tracker.requestPermission(); getName(); S.mode = "host"; hostRoom(); };
 $("bJoin").onclick = () => { audio(); tracker.requestPermission(); getName(); S.mode = "guest"; joinRoom($("joinCode").value); };
 $("bTrain").onclick = () => { audio(); tracker.requestPermission(); getName(); S.mode = "train"; S.opName = "Alvo (treino)"; startGame(); };
-$("bCancel").onclick = () => { peer?.destroy(); peer = null; show("menu"); };
+$("bCancel").onclick = () => { netReset(); show("menu"); };
 $("bShare").onclick = async () => {
   const url = location.origin + location.pathname + "?sala=" + $("roomCode").textContent;
   const text = `Bora jogar Tiro na Câmera! Código da sala: ${$("roomCode").textContent}`;
@@ -1182,7 +1344,7 @@ addEventListener("keydown", e => {
 addEventListener("keyup", e => { if (e.code === "Space") S.fireHeld = false; });
 
 // gancho de teste (usado só nos testes automáticos)
-window.__tc = {S, get V(){ return V; }, get worker(){ return !!worker; }, spawnDummy, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker};
+window.__tc = {S, get V(){ return V; }, get worker(){ return !!worker; }, spawnDummy, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker, send, NET};
 </script>
 </body>
 </html>
