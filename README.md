@@ -8,7 +8,7 @@ Jogo de tiro pela câmera do celular, 1 contra 1. Você aponta o celular para o 
 3. O outro digita o código e toca em **Entrar**.
 4. Mire no amigo e toque em **ATIRAR**. Quem zerar a vida do outro ganha o round; o próximo começa em 5 segundos.
 
-Também há o **Modo treino**, para testar sozinho mirando em qualquer pessoa.
+Também há o **Treinar sozinho**: aparece um boneco virtual no ambiente, preso no lugar pelo giroscópio. Ele anda, reage aos tiros, cai quando morre e atira de volta (dá para desligar no botão "Boneco atira"). Se tiver alguém na frente da câmera, também dá para mirar na pessoa.
 
 ## Dano
 | Parte | Multiplicador |

@@ -92,7 +92,7 @@
       <input id="joinCode" class="code" maxlength="4" placeholder="CÓDIGO" autocomplete="off">
       <button class="btn" id="bJoin" style="flex:.7">Entrar</button>
     </div>
-    <button class="btn ghost" id="bTrain">Modo treino (sozinho)</button>
+    <button class="btn ghost" id="bTrain">Treinar sozinho (boneco virtual)</button>
     <div class="status" id="menuStatus"></div>
   </div>
   <p class="note">Jogue em lugar aberto e seguro, longe de rua e escadas. É uma brincadeira com amigos: não aponte o celular para desconhecidos.</p>
@@ -135,6 +135,7 @@
   <div id="toast"></div>
 
   <div class="topright">
+    <button class="iconbtn hidden" id="bDummy">Boneco atira: sim</button>
     <button class="iconbtn" id="bSkel">Esqueleto: não</button>
     <button class="iconbtn" id="bSound">Som: sim</button>
     <button class="iconbtn" id="bExit">Sair</button>
@@ -200,7 +201,7 @@ const S = {
   fireHeld:false, scoped:false, shieldUntil:0, roundOver:false,
   showSkel:false, sound:localStorage.getItem("tc_sound") !== "0",
   persons:[],              // pessoas detectadas (em pixels da tela)
-  fx:[], floats:[], holes:[], shotCount:0, recoil:0, flashT:-1e9, hitMarker:0, hitMarkerKill:false, shake:0,
+  fx:[], floats:[], holes:[], dummyShoots:true, shotCount:0, recoil:0, flashT:-1e9, hitMarker:0, hitMarkerKill:false, shake:0,
 };
 for (const k in WEAPONS) S.ammo[k] = WEAPONS[k].mag;
 const W = () => WEAPONS[S.weaponKey];
@@ -371,6 +372,7 @@ function newRound(){
   $("overlay").classList.add("hidden");
   send({t:"hp", hp:S.hp});
   renderHud(); toast("LUTEM!", 1200);
+  if (S.mode === "train") spawnDummy();
 }
 
 /* =====================================================================
@@ -467,6 +469,138 @@ function buildPersons(){
     const height = Math.max(box.y1 - box.y0, sw * 3) / CH * (S.scoped ? 1 / (W().scope || 1) : 1);
     return {P, headC, headR, torso, arms, legs, box, height, sMid, sw};
   });
+  if (S.mode === "train"){ const vp = dummyPerson(performance.now()); if (vp) S.persons.push(vp); }
+}
+
+/* =====================================================================
+   BONECO VIRTUAL (treino sozinho): preso no ambiente pelo giroscópio,
+   anda de um lado para o outro, reage aos tiros e atira de volta
+   ===================================================================== */
+let V = {alive:false};
+function spawnDummy(){
+  const now = performance.now(), R = viewRect();
+  const sx = CW / 2 + (Math.random() - .5) * CW * .5, sy = CH * .5;
+  V = {alive:true, t0:now, hitT:-1e9, deadT:0,
+    H:CH * (.42 + Math.random() * .32),                         // altura na tela (= distância)
+    dir:tracker.toWorld(sx / R.s + R.sx, sy / R.s + R.sy, R.vw, R.vh), sx, sy,
+    amp:CW * (.04 + Math.random() * .12), spd:.4 + Math.random() * .7, ph:Math.random() * 6,
+    nextShot:now + 2500 + Math.random() * 2000};
+}
+function dummyPos(now){
+  if (!V.t0) return null;
+  const R = viewRect(), zoom = S.scoped ? (W().scope || 1) : 1;
+  let x = V.sx, y = V.sy;
+  if (V.dir){ const v = tracker.toVideo(V.dir, R.vw, R.vh); if (!v) return null; x = (v.x - R.sx) * R.s; y = (v.y - R.sy) * R.s; }
+  const walk = V.alive ? Math.sin((now - V.t0) / 1000 * V.spd + V.ph) * V.amp * zoom : 0;
+  return {x:x + walk, y, H:V.H * zoom, zoom};
+}
+function dummySkeleton(x, y, u){
+  const top = y - u * .5, P = (dx, dy) => ({x:x + dx * u, y:top + dy * u});
+  return {head:P(0, .068), headR:u * .062, neck:P(0, .14),
+    shL:P(-.13, .185), shR:P(.13, .185), elL:P(-.165, .33), elR:P(.165, .33), wrL:P(-.17, .465), wrR:P(.19, .44),
+    hipL:P(-.085, .52), hipR:P(.085, .52), knL:P(-.09, .74), knR:P(.09, .74), anL:P(-.095, .96), anR:P(.095, .96)};
+}
+function dummyPerson(now){
+  if (!V.alive) return null;
+  const d = dummyPos(now); if (!d) return null;
+  const u = d.H, k = dummySkeleton(d.x, d.y, u);
+  const seg = (a, b, w) => ({a, b, w});
+  return {virtual:true, headC:k.head, headR:k.headR * 1.1,
+    torso:[{x:k.shL.x - u * .02, y:k.shL.y - u * .02}, {x:k.shR.x + u * .02, y:k.shR.y - u * .02}, k.hipR, k.hipL],
+    arms:[seg(k.shL, k.elL, u * .045), seg(k.elL, k.wrL, u * .04), seg(k.shR, k.elR, u * .045), seg(k.elR, k.wrR, u * .04)],
+    legs:[seg(k.hipL, k.knL, u * .055), seg(k.knL, k.anL, u * .048), seg(k.hipR, k.knR, u * .055), seg(k.knR, k.anR, u * .048)],
+    box:{x0:d.x - u * .21, x1:d.x + u * .21, y0:d.y - u * .5, y1:d.y + u * .48}, height:u / CH / d.zoom, sw:u * .26};
+}
+function shade(c, f){ return `rgb(${c[0] * f | 0},${c[1] * f | 0},${c[2] * f | 0})`; }
+function drawDummy(now){
+  const d = dummyPos(now);
+  const offscreen = !d || d.x < -d.H * .2 || d.x > CW + d.H * .2 || d.y < -d.H * .5 || d.y > CH + d.H * .5;
+  if (offscreen){ if (V.alive) drawArrowTo(d); return; }
+  let fall = 0, alpha = 1;
+  if (!V.alive){ const a = (now - V.deadT) / 1000; fall = Math.min(1, a / .45); alpha = Math.max(0, 1 - Math.max(0, a - .9) / .5); if (alpha <= 0) return; }
+  const u = d.H, foot = {x:d.x, y:d.y + u * .48};
+  ctx.save(); ctx.globalAlpha = alpha;
+  // sombra no chão
+  ctx.fillStyle = "rgba(0,0,0,.28)"; ctx.beginPath(); ctx.ellipse(foot.x, foot.y, u * .16, u * .025, 0, 0, 7); ctx.fill();
+  ctx.translate(foot.x, foot.y); ctx.rotate(fall * 1.45 * (V.ph > 3 ? 1 : -1)); ctx.translate(-foot.x, -foot.y);
+  const k = dummySkeleton(d.x, d.y, u);
+  const hit = Math.max(0, 1 - (now - V.hitT) / 180);
+  if (hit > 0){ ctx.translate((Math.random() - .5) * u * .02 * hit, 0); }
+  const base = [222, 170, 40];   // amarelo de boneco de teste
+  const limb = (a, b, w, col) => {
+    const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1, nx = -dy / L * w, ny = dx / L * w;
+    const g = ctx.createLinearGradient(a.x + nx, a.y + ny, a.x - nx, a.y - ny);
+    g.addColorStop(0, shade(col, .55)); g.addColorStop(.35, shade(col, 1.1)); g.addColorStop(.6, shade(col, .95)); g.addColorStop(1, shade(col, .45));
+    ctx.strokeStyle = g; ctx.lineWidth = w * 2; ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  };
+  const dark = [55, 58, 64];
+  limb(k.hipL, k.knL, u * .05, dark); limb(k.knL, k.anL, u * .044, dark);
+  limb(k.hipR, k.knR, u * .05, dark); limb(k.knR, k.anR, u * .044, dark);
+  limb(k.anL, {x:k.anL.x - u * .04, y:k.anL.y + u * .01}, u * .025, [25, 25, 28]); limb(k.anR, {x:k.anR.x + u * .04, y:k.anR.y + u * .01}, u * .025, [25, 25, 28]);
+  limb(k.shL, k.elL, u * .042, base); limb(k.elL, k.wrL, u * .036, base);
+  // tronco
+  const tg = ctx.createLinearGradient(k.shL.x - u * .05, 0, k.shR.x + u * .05, 0);
+  tg.addColorStop(0, shade(base, .5)); tg.addColorStop(.35, shade(base, 1.08)); tg.addColorStop(.7, shade(base, .9)); tg.addColorStop(1, shade(base, .45));
+  ctx.fillStyle = tg; ctx.beginPath();
+  ctx.moveTo(k.shL.x - u * .03, k.shL.y); ctx.quadraticCurveTo(d.x, k.shL.y - u * .045, k.shR.x + u * .03, k.shR.y);
+  ctx.lineTo(k.hipR.x + u * .025, k.hipR.y + u * .02); ctx.quadraticCurveTo(d.x, k.hipR.y + u * .06, k.hipL.x - u * .025, k.hipL.y + u * .02); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = shade(dark, 1); ctx.fillRect(k.hipL.x - u * .03, k.hipL.y - u * .02, (k.hipR.x - k.hipL.x) + u * .06, u * .045); // cinto/quadril
+  // marcador de teste no peito
+  const mk = (cx, cy, r) => { ctx.fillStyle = "#111"; ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill();
+    ctx.fillStyle = "#f2c230"; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r * .85, 0, Math.PI / 2); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r * .85, Math.PI, Math.PI * 1.5); ctx.closePath(); ctx.fill(); };
+  mk(d.x, k.shL.y + u * .12, u * .04);
+  // pescoço e cabeça
+  limb(k.neck, {x:k.neck.x, y:k.neck.y - u * .03}, u * .028, base);
+  const hg = ctx.createRadialGradient(k.head.x - k.headR * .35, k.head.y - k.headR * .35, k.headR * .1, k.head.x, k.head.y, k.headR * 1.05);
+  hg.addColorStop(0, shade(base, 1.15)); hg.addColorStop(.7, shade(base, .85)); hg.addColorStop(1, shade(base, .45));
+  ctx.fillStyle = hg; ctx.beginPath(); ctx.ellipse(k.head.x, k.head.y, k.headR * .88, k.headR, 0, 0, 7); ctx.fill();
+  mk(k.head.x + k.headR * .45, k.head.y - k.headR * .1, k.headR * .28);
+  // braço direito com a arma
+  limb(k.shR, k.elR, u * .042, base); limb(k.elR, k.wrR, u * .036, base);
+  ctx.fillStyle = "#151517"; ctx.save(); ctx.translate(k.wrR.x, k.wrR.y); ctx.rotate(-.25);
+  ctx.fillRect(-u * .015, -u * .02, u * .085, u * .03); ctx.fillRect(-u * .005, 0, u * .025, u * .05); ctx.restore();
+  if (now - (V.shotT || -1e9) < 70){
+    const fx = k.wrR.x + u * .085, fy = k.wrR.y - u * .03, r = u * .06;
+    const fg = ctx.createRadialGradient(fx, fy, 0, fx, fy, r); fg.addColorStop(0, "#fffbe0"); fg.addColorStop(.4, "#ffc040"); fg.addColorStop(1, "rgba(255,100,0,0)");
+    ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(fx, fy, r, 0, 7); ctx.fill();
+  }
+  if (hit > 0){ ctx.globalCompositeOperation = "source-atop"; }
+  ctx.restore();
+  if (hit > 0){ // brilho vermelho do impacto
+    ctx.save(); ctx.globalAlpha = .35 * hit; ctx.fillStyle = "#ff2020";
+    ctx.beginPath(); ctx.ellipse(d.x, d.y, u * .22, u * .5, 0, 0, 7); ctx.fill(); ctx.restore();
+  }
+}
+function drawArrowTo(d){
+  let ang;
+  if (d) ang = Math.atan2(d.y - CH / 2, d.x - CW / 2);
+  else { const R = viewRect(); if (!V.dir) return;
+    // atrás de você: aponta para o lado mais perto
+    const v = tracker.toVideo(V.dir, R.vw, R.vh); ang = v ? 0 : Math.PI; }
+  const r = Math.min(CW, CH) * .38, x = CW / 2 + Math.cos(ang) * r, y = CH / 2 + Math.sin(ang) * r * .8;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
+  ctx.fillStyle = "rgba(255,59,59,.9)"; ctx.strokeStyle = "#000"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(18, 0); ctx.lineTo(-10, -13); ctx.lineTo(-4, 0); ctx.lineTo(-10, 13); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  ctx.font = "800 12px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = 3;
+  ctx.strokeText("BONECO", x, y + 28); ctx.fillText("BONECO", x, y + 28);
+}
+function dummyThink(now){
+  if (!V.alive){ if (V.deadT && now - V.deadT > 1600 && !S.roundOver){ S.opHp = MAX_HP; renderHud(); spawnDummy(); } return; }
+  if (!S.dummyShoots || S.roundOver || now < V.nextShot) return;
+  V.nextShot = now + 2200 + Math.random() * 2600;
+  const d = dummyPos(now);
+  if (!d || d.x < 0 || d.x > CW) return;            // só atira se estiver à sua vista
+  V.shotT = now;
+  if (S.sound){ audio(); const t = AC.currentTime; noise(t, .18, 1800, .35, "lowpass", .7, AC.shotBus); tone(t, 110, 40, .15, .3, "sine", AC.shotBus); }
+  const acc = .55 + Math.min(.3, d.H / CH * .3);    // mais perto = mais preciso
+  if (Math.random() < acc){
+    const zones = ["tronco", "tronco", "tronco", "braco", "perna", "cabeca"];
+    const zone = zones[Math.random() * zones.length | 0];
+    const dmg = Math.round(9 * ZONES[zone].mult * (.8 + Math.random() * .4));
+    setTimeout(() => receiveHit({dmg, zone, w:"pistola"}), 60);
+  } else { log("💨 O boneco errou o tiro"); }
 }
 
 function pointInPoly(p, poly){
@@ -546,8 +680,13 @@ function registerHit(dmg, zone, p, person){
   S.fx.push({type:"ring", x:p.x, y:p.y, t:performance.now(), head});
 
   if (S.mode === "train"){
+    if (person?.virtual) V.hitT = performance.now();
     S.opHp = Math.max(0, S.opHp - dmg);
-    if (S.opHp <= 0){ S.myScore++; S.hitMarkerKill = true; SFX.kill(); toast("ALVO ELIMINADO!", 1400); setTimeout(() => { S.opHp = MAX_HP; renderHud(); }, 1500); }
+    if (S.opHp <= 0){
+      S.myScore++; S.hitMarkerKill = true; SFX.kill(); toast("ALVO ELIMINADO!", 1400);
+      if (V.alive){ V.alive = false; V.deadT = performance.now(); }
+      else setTimeout(() => { S.opHp = MAX_HP; renderHud(); }, 1500);
+    }
     renderHud();
     return;
   }
@@ -596,6 +735,7 @@ function loop(){
   } else { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, CW, CH); }
 
   drawHoles(now);
+  if (S.mode === "train"){ dummyThink(now); drawDummy(now); }
 
   const c = crosshair();
   const aim = hitTest(c);
@@ -851,7 +991,8 @@ async function startGame(){
     $("loadMsg").textContent = "Carregando a IA que reconhece o corpo…";
     await loadPose();
     $("loading").classList.add("hidden");
-    toast(S.mode === "train" ? "TREINO: mire em alguém" : `Contra ${S.opName}. LUTEM!`, 2000);
+    toast(S.mode === "train" ? "TREINO: acerte o boneco" : `Contra ${S.opName}. LUTEM!`, 2000);
+    if (S.mode === "train"){ spawnDummy(); $("bDummy").classList.remove("hidden"); }
     S.shieldUntil = performance.now() + SPAWN_SHIELD_MS;
   } catch (e) {
     console.error(e);
@@ -885,6 +1026,7 @@ $("bScope").onclick = () => { S.scoped = !S.scoped; $("bScope").textContent = S.
 $("bWeapon").onclick = () => $("wmenu").classList.remove("hidden");
 $("bWClose").onclick = () => $("wmenu").classList.add("hidden");
 $("wgrid").onclick = e => { const b = e.target.closest("[data-w]"); if (b){ selectWeapon(b.dataset.w); $("wmenu").classList.add("hidden"); } };
+$("bDummy").onclick = () => { S.dummyShoots = !S.dummyShoots; $("bDummy").textContent = "Boneco atira: " + (S.dummyShoots ? "sim" : "não"); };
 $("bSkel").onclick = () => { S.showSkel = !S.showSkel; $("bSkel").textContent = "Esqueleto: " + (S.showSkel ? "sim" : "não"); };
 $("bSound").onclick = () => { S.sound = !S.sound; localStorage.setItem("tc_sound", S.sound ? "1" : "0"); $("bSound").textContent = "Som: " + (S.sound ? "sim" : "não"); };
 $("bSound").textContent = "Som: " + (S.sound ? "sim" : "não");
@@ -899,7 +1041,7 @@ addEventListener("keydown", e => {
 addEventListener("keyup", e => { if (e.code === "Space") S.fireHeld = false; });
 
 // gancho de teste (usado só nos testes automáticos)
-window.__tc = {S, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker};
+window.__tc = {S, get V(){ return V; }, spawnDummy, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker};
 </script>
 </body>
 </html>
