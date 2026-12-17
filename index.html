@@ -408,12 +408,49 @@ addEventListener("resize", resize);
 async function startCamera(){
   const stream = await navigator.mediaDevices.getUserMedia({
     audio:false,
-    video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}},
+    // 960x540 a 30 qps: menos atraso e menos trabalho por quadro (a IA usa bem menos que isso)
+    video:{facingMode:{ideal:"environment"}, width:{ideal:960}, height:{ideal:540}, frameRate:{ideal:30, max:30}},
   });
   video.srcObject = stream;
   await video.play();
+  measureLatency();
+}
+/* Mede o atraso real da câmera (captura -> tela) para sincronizar giroscópio e imagem */
+function measureLatency(){
+  if (!video.requestVideoFrameCallback) return;
+  let est = null;
+  const cb = (now, meta) => {
+    if (meta && meta.captureTime && meta.expectedDisplayTime){
+      const lat = meta.expectedDisplayTime - meta.captureTime;
+      if (lat > 0 && lat < 600){ est = est == null ? lat : est * .9 + lat * .1; tracker.setLatency(est); }
+    }
+    video.requestVideoFrameCallback(cb);
+  };
+  video.requestVideoFrameCallback(cb);
+}
+
+/* IA num processo separado (Web Worker); se o celular não suportar, roda na página mesmo */
+let worker = null, workerBusy = false;
+function loadPoseWorker(){
+  return new Promise((resolve, reject) => {
+    if (!window.Worker || !window.createImageBitmap) return reject(new Error("sem worker"));
+    const w = new Worker("detector-worker.js");
+    const to = setTimeout(() => { w.terminate(); reject(new Error("worker demorou")); }, 30000);
+    w.onmessage = e => {
+      const m = e.data;
+      if (m.type === "ready"){ clearTimeout(to); worker = w; resolve(); }
+      else if (m.type === "error"){ clearTimeout(to); w.terminate(); reject(new Error(m.message)); }
+      else if (m.type === "result"){
+        S.rawPoses = m.poses; S.lastDetect = performance.now(); workerBusy = false;
+        detectCost = detectCost * .8 + m.cost * .2;
+      }
+    };
+    w.onerror = err => { clearTimeout(to); w.terminate(); reject(err); };
+    w.postMessage({type:"init", wasmBase:new URL("vendor/wasm", location.href).href, model:new URL("models/pose_landmarker_lite.task", location.href).href});
+  });
 }
 async function loadPose(){
+  try { await loadPoseWorker(); return; } catch (e) { console.warn("IA em worker indisponível, rodando na página", e); }
   const fs = await FilesetResolver.forVisionTasks("vendor/wasm");
   const opts = delegate => ({
     baseOptions:{modelAssetPath:"models/pose_landmarker_lite.task", delegate},
@@ -438,6 +475,19 @@ function toScreen(lm, R){ return {x:(lm.x * R.vw - R.sx) * R.s, y:(lm.y * R.vh -
 let lastDetectRun = 0, detectCost = 20;
 function detect(){
   const now = performance.now();
+  if (worker){
+    const interval = Math.max(Q === "alto" ? 40 : 90, detectCost * 1.2);
+    if (workerBusy || video.readyState < 2 || video.currentTime === lastVideoTime || now - lastDetectRun < interval) return;
+    lastVideoTime = video.currentTime; lastDetectRun = now; workerBusy = true;
+    const vw = video.videoWidth, vh = video.videoHeight, sc = Math.min(1, 480 / Math.max(vw, vh));
+    const opts = {resizeWidth:Math.round(vw * sc), resizeHeight:Math.round(vh * sc), resizeQuality:"low"};
+    createImageBitmap(video, opts).catch(() => createImageBitmap(video))
+      .then(bmp => worker.postMessage({type:"frame", bitmap:bmp, ts:now}, [bmp]))
+      .catch(() => { workerBusy = false; });
+    // se o worker travar, libera depois de 1 s
+    setTimeout(() => { if (workerBusy && performance.now() - lastDetectRun > 1000) workerBusy = false; }, 1100);
+    return;
+  }
   const interval = Math.max(Q === "alto" ? 50 : 100, detectCost * 2.2);
   if (!pose || detectBusy || video.readyState < 2 || video.currentTime === lastVideoTime || now - lastDetectRun < interval) return;
   lastVideoTime = video.currentTime; detectBusy = true; lastDetectRun = now;
@@ -1074,7 +1124,7 @@ addEventListener("keydown", e => {
 addEventListener("keyup", e => { if (e.code === "Space") S.fireHeld = false; });
 
 // gancho de teste (usado só nos testes automáticos)
-window.__tc = {S, get V(){ return V; }, spawnDummy, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker};
+window.__tc = {S, get V(){ return V; }, get worker(){ return !!worker; }, spawnDummy, hitTest, tryFire, receiveHit, buildPersons, WEAPONS, wallImpact, tracker};
 </script>
 </body>
 </html>
