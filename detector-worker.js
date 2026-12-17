@@ -10,12 +10,13 @@ self.onmessage = async (e) => {
       const fs = await Vision.FilesetResolver.forVisionTasks(m.wasmBase);
       const opts = delegate => ({
         baseOptions: { modelAssetPath: m.model, delegate },
-        runningMode: "VIDEO", numPoses: 2,
-        minPoseDetectionConfidence: .5, minPosePresenceConfidence: .5, minTrackingConfidence: .5,
+        runningMode: "VIDEO", numPoses: m.numPoses || 1,
+        minPoseDetectionConfidence: .35, minPosePresenceConfidence: .35, minTrackingConfidence: .35,
       });
+      let delegate = "GPU";
       try { pose = await Vision.PoseLandmarker.createFromOptions(fs, opts("GPU")); }
-      catch (err) { pose = await Vision.PoseLandmarker.createFromOptions(fs, opts("CPU")); }
-      postMessage({ type: "ready" });
+      catch (err) { delegate = "CPU"; pose = await Vision.PoseLandmarker.createFromOptions(fs, opts("CPU")); }
+      postMessage({ type: "ready", delegate });
     } catch (err) {
       postMessage({ type: "error", message: String((err && err.message) || err) });
     }
@@ -27,6 +28,6 @@ self.onmessage = async (e) => {
       poses = (r.landmarks || []).map(l => l.map(p => ({ x: p.x, y: p.y, visibility: p.visibility ?? 1 })));
     } catch (err) { /* quadro ruim: ignora */ }
     m.bitmap.close();
-    postMessage({ type: "result", poses, cost: performance.now() - t0 });
+    postMessage({ type: "result", poses, ts: m.ts, cost: performance.now() - t0 });
   }
 };
