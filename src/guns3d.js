@@ -5,6 +5,29 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+
+/* Junta todas as peças da arma (e das mãos) por material: de ~150 desenhos por quadro para ~12 */
+function mergeByMaterial(group) {
+  group.updateMatrixWorld(true);
+  const byMat = new Map();
+  group.traverse(o => {
+    if (!o.isMesh) return;
+    let g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+    g.applyMatrix4(o.matrixWorld);
+    for (const k of Object.keys(g.attributes)) if (!["position", "normal", "uv"].includes(k)) g.deleteAttribute(k);
+    if (!g.attributes.uv) g.setAttribute("uv", new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    g.clearGroups();
+    if (!byMat.has(o.material)) byMat.set(o.material, []);
+    byMat.get(o.material).push(g);
+  });
+  for (const c of [...group.children]) group.remove(c);
+  for (const [mat, list] of byMat) {
+    const merged = mergeGeometries(list, false);
+    list.forEach(g => g.dispose());
+    if (merged) { const m = new THREE.Mesh(merged, mat); m.frustumCulled = false; group.add(m); }
+  }
+}
 
 /* ---------------- Texturas geradas ---------------- */
 function woodTexture(repeat) {
@@ -346,7 +369,9 @@ function smokeTexture() {
 
 export function createGunView(canvas) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  let quality = "alto";
+  const pixelRatio = () => quality === "alto" ? Math.min(devicePixelRatio || 1, 1.5) : 1;
+  renderer.setPixelRatio(pixelRatio());
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.3;
@@ -365,7 +390,7 @@ export function createGunView(canvas) {
   const light = new THREE.PointLight(0xffaa44, 0, .6, 2);
   for (const [k, build] of Object.entries(BUILDERS)) {
     const gun = build(M);
-    gun.g.traverse(o => { if (o.isMesh) o.frustumCulled = false; });
+    mergeByMaterial(gun.g);
     const fl = new THREE.Sprite(flashMat); fl.position.set(gun.muzzle[0], gun.muzzle[1], gun.muzzle[2] - .03); fl.visible = false;
     gun.g.add(fl); gun.flash = fl;
     gun.g.visible = false; scene.add(gun.g);
@@ -433,7 +458,7 @@ export function createGunView(canvas) {
   let envRT = null, lastEnv = 0;
   function updateEnvironment(video) {
     const now = performance.now();
-    if (!video || video.readyState < 2 || now - lastEnv < 1500) return;
+    if (!video || video.readyState < 2 || now - lastEnv < (quality === "alto" ? 4000 : 12000)) return;
     lastEnv = now;
     // panorama aproximado: o quadro da câmera no meio e espelhado nas laterais
     envCtx.drawImage(video, 64, 16, 128, 96);
@@ -460,7 +485,10 @@ export function createGunView(canvas) {
     scene.environmentIntensity = .9;
   }
 
+  let W0 = 1, H0 = 1;
+  function setQuality(q) { quality = q; renderer.setPixelRatio(pixelRatio()); resize(W0, H0); }
   function resize(w, h) {
+    W0 = w; H0 = h;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.fov = w < h ? 66 : 52;   // em retrato abre o campo de visão
@@ -498,5 +526,5 @@ export function createGunView(canvas) {
     if (st.hidden && !flying.length && !smokes.length) { renderer.clear(); return; }
     renderer.render(scene, camera);
   }
-  return { resize, render };
+  return { resize, render, setQuality };
 }

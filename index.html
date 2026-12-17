@@ -42,7 +42,7 @@
   #game{position:fixed;inset:0}
   #cv,#gunCv{position:absolute;inset:0;width:100%;height:100%}
   #gunCv{pointer-events:none}
-  video{display:none}
+  #video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;transform-origin:50% 50%}
   .hud-top{position:absolute;left:0;right:0;top:0;padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 0 max(12px,env(safe-area-inset-left));display:flex;gap:12px;align-items:flex-start;pointer-events:none}
   .hpbox{flex:1;max-width:300px}
   .hpbox.right{text-align:right;margin-left:auto}
@@ -63,7 +63,9 @@
   .fire{width:min(26vmin,120px);height:min(26vmin,120px);border-radius:50%;background:radial-gradient(circle at 40% 35%,#ff6b6b,#c41010);border:4px solid rgba(255,255,255,.7);box-shadow:0 6px 20px rgba(0,0,0,.5);font-weight:900;font-size:15px;letter-spacing:.05em}
   .fire:active,.fire.down{transform:scale(.93);filter:brightness(1.2)}
   .small-round{width:min(15vmin,64px);height:min(15vmin,64px);border-radius:50%;background:var(--panel);border:2px solid var(--line);font-size:12px;font-weight:800}
-  .topright{position:absolute;right:max(10px,env(safe-area-inset-right));top:calc(max(10px,env(safe-area-inset-top)) + 54px);display:flex;flex-direction:column;gap:8px}
+  .topright{position:absolute;right:max(10px,env(safe-area-inset-right));top:calc(max(10px,env(safe-area-inset-top)) + 54px);display:flex;flex-direction:column;gap:8px;align-items:flex-end;z-index:2}
+  #opts{display:flex;flex-direction:column;gap:6px;background:rgba(10,12,15,.9);border:1px solid var(--line);border-radius:12px;padding:8px}
+  #opts.hidden{display:none}
   .iconbtn{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;font-weight:700}
   #toast{position:absolute;left:50%;top:22%;transform:translateX(-50%);font-size:clamp(20px,5vw,34px);font-weight:900;text-align:center;text-shadow:0 2px 10px #000;pointer-events:none;white-space:pre-line;transition:opacity .3s}
   #hurt{position:absolute;inset:0;pointer-events:none;opacity:0;background:radial-gradient(ellipse at center,transparent 35%,rgba(255,0,0,.75) 100%);transition:opacity .35s}
@@ -135,10 +137,14 @@
   <div id="toast"></div>
 
   <div class="topright">
-    <button class="iconbtn hidden" id="bDummy">Boneco atira: sim</button>
-    <button class="iconbtn" id="bSkel">Esqueleto: não</button>
-    <button class="iconbtn" id="bSound">Som: sim</button>
-    <button class="iconbtn" id="bExit">Sair</button>
+    <button class="iconbtn" id="bOpts" aria-label="Opções">⚙ Opções</button>
+    <div id="opts" class="hidden">
+      <button class="iconbtn hidden" id="bDummy">Boneco atira: sim</button>
+      <button class="iconbtn" id="bQuality">Gráficos: alto</button>
+      <button class="iconbtn" id="bSound">Som: sim</button>
+      <button class="iconbtn" id="bSkel">Esqueleto: não</button>
+      <button class="iconbtn" id="bExit">Sair</button>
+    </div>
   </div>
 
   <div class="ctrls">
@@ -382,8 +388,16 @@ const video = $("video"), cv = $("cv"), ctx = cv.getContext("2d");
 let pose = null, lastVideoTime = -1, detectBusy = false;
 let DPR = 1, CW = 0, CH = 0;
 
+/* Qualidade gráfica: "alto" ou "leve" (liga sozinho se o celular não der conta) */
+let Q = localStorage.getItem("tc_q") || "alto";
+function setQuality(q, auto){
+  Q = q; localStorage.setItem("tc_q", q);
+  $("bQuality").textContent = "Gráficos: " + (q === "alto" ? "alto" : "leve");
+  gunView?.setQuality(q); resize();
+  if (auto) toast("Gráficos no modo leve\npara rodar melhor", 2500);
+}
 function resize(){
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  DPR = Math.min(window.devicePixelRatio || 1, Q === "alto" ? 1.5 : 1);
   CW = innerWidth; CH = innerHeight;
   cv.width = CW * DPR; cv.height = CH * DPR;
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -403,7 +417,7 @@ async function loadPose(){
   const fs = await FilesetResolver.forVisionTasks("vendor/wasm");
   const opts = delegate => ({
     baseOptions:{modelAssetPath:"models/pose_landmarker_lite.task", delegate},
-    runningMode:"VIDEO", numPoses:3,
+    runningMode:"VIDEO", numPoses:2,
     minPoseDetectionConfidence:.5, minPosePresenceConfidence:.5, minTrackingConfidence:.5,
   });
   try { pose = await PoseLandmarker.createFromOptions(fs, opts("GPU")); }
@@ -420,13 +434,18 @@ function viewRect(){
 }
 function toScreen(lm, R){ return {x:(lm.x * R.vw - R.sx) * R.s, y:(lm.y * R.vh - R.sy) * R.s, v:lm.visibility ?? 1}; }
 
+/* A IA roda no máximo ~20x/s (10x/s no modo leve) e se adapta ao tempo que leva em cada celular */
+let lastDetectRun = 0, detectCost = 20;
 function detect(){
-  if (!pose || detectBusy || video.readyState < 2 || video.currentTime === lastVideoTime) return;
-  lastVideoTime = video.currentTime; detectBusy = true;
+  const now = performance.now();
+  const interval = Math.max(Q === "alto" ? 50 : 100, detectCost * 2.2);
+  if (!pose || detectBusy || video.readyState < 2 || video.currentTime === lastVideoTime || now - lastDetectRun < interval) return;
+  lastVideoTime = video.currentTime; detectBusy = true; lastDetectRun = now;
   try {
-    const res = pose.detectForVideo(video, performance.now());
+    const res = pose.detectForVideo(video, now);
     S.rawPoses = res.landmarks || [];
     S.lastDetect = performance.now();
+    detectCost = detectCost * .8 + (S.lastDetect - now) * .2;
   } catch (e) { console.warn(e); }
   detectBusy = false;
 }
@@ -434,7 +453,7 @@ function detect(){
 /* Converte os pontos do corpo em zonas atingíveis (cabeça, tronco, braços, pernas) */
 function buildPersons(){
   const R = viewRect();
-  const raw = (performance.now() - (S.lastDetect || 0) < 400) ? (S.rawPoses || []) : [];
+  const raw = (performance.now() - (S.lastDetect || 0) < 700) ? (S.rawPoses || []) : [];
   S.persons = raw.map(lms => {
     const P = lms.map(l => toScreen(l, R));
     const ok = i => P[i] && P[i].v > .35;
@@ -717,8 +736,21 @@ function selectWeapon(k){
 /* =====================================================================
    DESENHO
    ===================================================================== */
+let lastFrame = 0, fpsAcc = 0, fpsN = 0, fpsT0 = 0, slowSecs = 0, videoTf = "";
 function loop(){
   requestAnimationFrame(loop);
+  const t0 = performance.now();
+  if (t0 - lastFrame < 15.5) return;              // máximo 60 quadros/s (celulares de 120 Hz)
+  // mede o desempenho; se ficar abaixo de ~24 qps por 4 s, passa para o modo leve
+  if (lastFrame){ fpsAcc += t0 - lastFrame; fpsN++; }
+  lastFrame = t0;
+  if (!fpsT0) fpsT0 = t0;
+  if (t0 - fpsT0 > 1000){
+    const fps = fpsN ? 1000 / (fpsAcc / fpsN) : 60;
+    slowSecs = fps < 24 && !S.scoped ? slowSecs + 1 : 0;
+    if (slowSecs >= 4 && Q === "alto" && !S.qualityLocked) setQuality("leve", true);
+    fpsAcc = fpsN = 0; fpsT0 = t0;
+  }
   if (!CW) resize();
   detect();
   buildPersons();
@@ -726,13 +758,12 @@ function loop(){
 
   const now = performance.now();
   ctx.save();
-  if (S.shake > .3){ ctx.translate((Math.random() - .5) * S.shake, (Math.random() - .5) * S.shake); S.shake *= .88; }
-
-  // vídeo
-  if (video.readyState >= 2){
-    const R = viewRect();
-    ctx.drawImage(video, R.sx, R.sy, R.sw, R.sh, 0, 0, CW, CH);
-  } else { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, CW, CH); }
+  ctx.clearRect(0, 0, CW, CH);
+  // o vídeo é mostrado pelo próprio navegador (bem mais leve que redesenhar); aqui só tremor e zoom
+  let shx = 0, shy = 0;
+  if (S.shake > .3){ shx = (Math.random() - .5) * S.shake; shy = (Math.random() - .5) * S.shake; ctx.translate(shx, shy); S.shake *= .88; }
+  const tf = `translate(${shx.toFixed(1)}px,${shy.toFixed(1)}px) scale(${S.scoped ? (W().scope || 1) : 1})`;
+  if (tf !== videoTf){ video.style.transform = tf; videoTf = tf; }
 
   drawHoles(now);
   if (S.mode === "train"){ dummyThink(now); drawDummy(now); }
@@ -981,7 +1012,7 @@ function toast(t, ms = 1500){ const el = $("toast"); el.textContent = t; el.styl
 function show(id){ for (const s of ["menu", "lobby", "game"]) $(s).classList.toggle("hidden", s !== id); }
 
 async function startGame(){
-  show("game"); resize();
+  show("game"); setQuality(Q);
   renderHud(); renderAmmo(); renderWeaponGrid(); selectWeapon(S.weaponKey);
   try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.("landscape"); } catch {}
   try { await navigator.wakeLock?.request("screen"); } catch {}
@@ -1026,6 +1057,8 @@ $("bScope").onclick = () => { S.scoped = !S.scoped; $("bScope").textContent = S.
 $("bWeapon").onclick = () => $("wmenu").classList.remove("hidden");
 $("bWClose").onclick = () => $("wmenu").classList.add("hidden");
 $("wgrid").onclick = e => { const b = e.target.closest("[data-w]"); if (b){ selectWeapon(b.dataset.w); $("wmenu").classList.add("hidden"); } };
+$("bOpts").onclick = () => $("opts").classList.toggle("hidden");
+$("bQuality").onclick = () => { S.qualityLocked = true; setQuality(Q === "alto" ? "leve" : "alto"); };
 $("bDummy").onclick = () => { S.dummyShoots = !S.dummyShoots; $("bDummy").textContent = "Boneco atira: " + (S.dummyShoots ? "sim" : "não"); };
 $("bSkel").onclick = () => { S.showSkel = !S.showSkel; $("bSkel").textContent = "Esqueleto: " + (S.showSkel ? "sim" : "não"); };
 $("bSound").onclick = () => { S.sound = !S.sound; localStorage.setItem("tc_sound", S.sound ? "1" : "0"); $("bSound").textContent = "Som: " + (S.sound ? "sim" : "não"); };
